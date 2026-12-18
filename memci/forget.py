@@ -31,8 +31,13 @@ _KNOWN_ROOT_DIRS = {
     "api", "web", "server", "client", "migrations", "infra", "deploy", "ci",
 }
 
-_MIME_PREFIXES = {
-    "application", "text", "image", "audio", "video", "multipart", "font", "message",
+_PLACEHOLDER_SEGMENTS = {
+    "path", "to", "foo", "bar", "baz", "example", "your-app", "my-app", "xxx", "yyy",
+}
+_MAKE_ENGLISH_STOPWORDS = {
+    "sure", "it", "the", "a", "an", "this", "that", "these", "those", "changes",
+    "sense", "clear", "use", "up", "out", "new", "your", "our", "all", "any",
+    "every", "small", "minimal", "focused", "clean", "explicit", "no", "not",
 }
 
 _PATH_SHAPE_RE = re.compile(r"^(?:\./)?[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
@@ -99,11 +104,19 @@ def _run_git(repo_path: Path, args: list[str]) -> tuple[int, str]:
         return 1, ""
 
 
+_MIME_PREFIXES = {
+    "application", "text", "image", "audio", "video", "multipart", "font", "message",
+}
+
 def _git_ls_files(repo_path: Path) -> set[str]:
+    files: set[str] = set()
     rc, out = _run_git(repo_path, ["ls-files"])
-    if rc != 0:
-        return set()
-    return {line.strip() for line in out.splitlines() if line.strip()}
+    if rc == 0:
+        files.update(line.strip() for line in out.splitlines() if line.strip())
+    rc2, out2 = _run_git(repo_path, ["ls-tree", "-r", "--name-only", "HEAD"])
+    if rc2 == 0:
+        files.update(line.strip() for line in out2.splitlines() if line.strip())
+    return files
 
 
 def _git_deleted_commit(repo_path: Path, rel_path: str) -> str:
@@ -180,6 +193,13 @@ def _is_path_like_token(token: str, repo_top_dirs: set[str]) -> str | None:
     last = parts[-1]
     suffix = Path(last).suffix.lower()
 
+    # Skip obvious documentation placeholders like `path/to/test.py` or `foo/bar.ts`
+    low_parts = [p.lower() for p in parts]
+    if len(low_parts) >= 2 and low_parts[0] == "path" and low_parts[1] == "to":
+        return None
+    if any(p in _PLACEHOLDER_SEGMENTS for p in low_parts[:-1]) and low_parts[0] in _PLACEHOLDER_SEGMENTS:
+        return None
+
     if len(parts) >= 2:
         if first.lower() in _MIME_PREFIXES and not suffix:
             return None
@@ -233,15 +253,50 @@ def _extract_path_candidates(text: str, repo_top_dirs: set[str]) -> list[str]:
     return found
 
 
+_SKIP_PROSE_MARKERS = (
+    "gitignored", "auto-generated", "for example", "e.g.", "like `",
+    "instead of `", "do not create", "prefer `", "if exists",
+    "replacing the former", "former ", "previously ", "migrated from", "was removed",
+)
+_BUILD_PREFIXES = ("target/", "build/", "dist/", ".artifacts/", "node_modules/", "out/", "tmp/")
+
+
+def _discover_memory_files(repo_root: Path, git_files: set[str]) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for rel in _MEMORY_FILES:
+        if (repo_root / rel).is_file():
+            found.append(rel)
+            seen.add(rel)
+    for gf in sorted(git_files):
+        if gf in seen:
+            continue
+        if gf.endswith("/CLAUDE.md") or gf.endswith("/AGENTS.md"):
+            if (repo_root / gf).is_file():
+                found.append(gf)
+                seen.add(gf)
+    return found
+
+
 def _path_exists_in_repo(repo_path: Path, git_files: set[str], rel_path: str) -> bool:
-    if rel_path in git_files:
+    norm = rel_path.rstrip("/")
+    if norm in git_files:
         return True
     # Also consider directories tracked via files inside them.
-    prefix = rel_path.rstrip("/") + "/"
+    prefix = norm + "/"
     if any(gf.startswith(prefix) for gf in git_files):
         return True
+    # Support monorepo sub-package relative paths and bare filenames (e.g. `src/cli/x.ts` in `packages/next/src/cli/x.ts`)
+    suffix = "/" + norm
+    if any(gf.endswith(suffix) for gf in git_files):
+        return True
+    # Support extensionless JS/TS/Python module imports (e.g. `lib/api` -> `frontend/src/lib/api.ts`)
+    if not Path(norm).suffix:
+        for ext in (".ts", ".tsx", ".js", ".jsx", ".py"):
+            if (norm + ext) in git_files or any(gf.endswith(suffix + ext) for gf in git_files):
+                return True
     try:
-        return (repo_path / rel_path).exists()
+        return (repo_path / norm).exists()
     except OSError:
         return False
 
@@ -316,11 +371,12 @@ def audit_memory_files(
     positive_claims: dict[str, list[tuple[str, int, str]]] = {}
     negative_claims: dict[str, list[tuple[str, int, str]]] = {}
 
-    # 1. Inspect memory files in repo_root.
-    for rel_mem_file in _MEMORY_FILES:
+    # 1. Inspect root and nested CLAUDE.md / AGENTS.md memory files in repo_root.
+    for rel_mem_file in _discover_memory_files(repo_root, git_files):
         mem_path = repo_root / rel_mem_file
         if not mem_path.is_file():
             continue
+        mem_parent = str(Path(rel_mem_file).parent)
         try:
             lines = mem_path.read_text(encoding="utf-8", errors="ignore").splitlines()
         except OSError:
@@ -335,26 +391,37 @@ def audit_memory_files(
             if not stripped or stripped.startswith("<!--"):
                 continue
 
+            low_line = stripped.lower()
+            skip_dead_file_check = any(marker in low_line for marker in _SKIP_PROSE_MARKERS)
+
             # 1a. Dead file references from backticked path-like tokens.
-            for rel_ref in _extract_path_candidates(raw_line, repo_top_dirs):
-                if not _path_exists_in_repo(repo_root, git_files, rel_ref):
-                    del_commit = _git_deleted_commit(repo_root, rel_ref)
-                    if del_commit:
-                        reason = f"Referenced path `{rel_ref}` no longer exists (deleted in commit {del_commit})"
-                    else:
-                        reason = f"Referenced path `{rel_ref}` does not exist in repository"
-                    _add_finding(
-                        _make_finding(
-                            kind="dead_file",
-                            source_file=rel_mem_file,
-                            line_no=line_no,
-                            rule_text=stripped,
-                            missing_ref=rel_ref,
-                            deleted_commit=del_commit,
-                            skill_id="",
-                            reason=reason,
+            if not skip_dead_file_check:
+                for rel_ref in _extract_path_candidates(raw_line, repo_top_dirs):
+                    if any(rel_ref.startswith(bp) for bp in _BUILD_PREFIXES):
+                        continue
+                    exists_here = _path_exists_in_repo(repo_root, git_files, rel_ref)
+                    if not exists_here and mem_parent != ".":
+                        exists_here = _path_exists_in_repo(repo_root, git_files, f"{mem_parent}/{rel_ref}")
+                    if not exists_here:
+                        del_commit = _git_deleted_commit(repo_root, rel_ref)
+                        if not del_commit and mem_parent != ".":
+                            del_commit = _git_deleted_commit(repo_root, f"{mem_parent}/{rel_ref}")
+                        if del_commit:
+                            reason = f"Referenced path `{rel_ref}` no longer exists (deleted in commit {del_commit})"
+                        else:
+                            reason = f"Referenced path `{rel_ref}` does not exist in repository"
+                        _add_finding(
+                            _make_finding(
+                                kind="dead_file",
+                                source_file=rel_mem_file,
+                                line_no=line_no,
+                                rule_text=stripped,
+                                missing_ref=rel_ref,
+                                deleted_commit=del_commit,
+                                skill_id="",
+                                reason=reason,
+                            )
                         )
-                    )
 
             # 1b. Dead npm/pnpm/yarn/bun scripts (if package.json exists).
             if pkg_scripts is not None:
@@ -374,25 +441,31 @@ def audit_memory_files(
                             )
                         )
 
-            # 1c. Dead Makefile targets (if Makefile exists).
+            # 1c. Dead Makefile targets (if Makefile exists) — only inspect code blocks / backticks to skip English "make sure".
             if make_targets is not None:
-                for m in _MAKE_TARGET_RE.finditer(raw_line):
-                    target_name = m.group(1)
-                    if target_name.startswith("-") or "=" in target_name:
-                        continue
-                    if target_name not in make_targets:
-                        _add_finding(
-                            _make_finding(
-                                kind="dead_script",
-                                source_file=rel_mem_file,
-                                line_no=line_no,
-                                rule_text=stripped,
-                                missing_ref=f"make {target_name}",
-                                deleted_commit="",
-                                skill_id="",
-                                reason=f"Make target `{target_name}` not found in Makefile",
+                code_spans = [raw_line] if in_code_fence else [m.group(1) for m in _BACKTICK_RE.finditer(raw_line)]
+                for span in code_spans:
+                    for m in _MAKE_TARGET_RE.finditer(span):
+                        target_name = m.group(1)
+                        if (
+                            target_name.startswith("-")
+                            or "=" in target_name
+                            or target_name.lower() in _MAKE_ENGLISH_STOPWORDS
+                        ):
+                            continue
+                        if target_name not in make_targets:
+                            _add_finding(
+                                _make_finding(
+                                    kind="dead_script",
+                                    source_file=rel_mem_file,
+                                    line_no=line_no,
+                                    rule_text=stripped,
+                                    missing_ref=f"make {target_name}",
+                                    deleted_commit="",
+                                    skill_id="",
+                                    reason=f"Make target `{target_name}` not found in Makefile",
+                                )
                             )
-                        )
 
             # 1d. Collect stances for contradiction detection (skip fenced code blocks).
             if not in_code_fence:
